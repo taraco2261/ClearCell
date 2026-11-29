@@ -1,0 +1,480 @@
+import { inspect } from 'node:util';
+import type { ChartWidget, DataObject, DisplayObject } from '../shared/types';
+import type { CellTarget, ClearCellStore } from './store';
+
+export interface EvalResult {
+  output: string;
+  isError: boolean;
+  mutated: boolean;
+  skipSnapshot?: boolean;
+}
+
+export interface EvalContext {
+  selfCell?: DataObject;
+  isNested?: boolean;
+}
+
+function inferType(value: unknown): DataObject['schema']['type'] {
+  if (typeof value === 'number') return 'number';
+  if (typeof value === 'boolean') return 'boolean';
+  if (value instanceof Date) return 'date';
+  if (typeof value === 'object' && value !== null) return 'json';
+  return 'string';
+}
+
+export function evaluateCommand(
+  command: string,
+  store: ClearCellStore,
+  ctx: EvalContext = {}
+): EvalResult {
+  let mutated = false;
+  let snapshotTaken = false;
+  let skipSnapshot = false;
+
+  const ensureSnapshot = () => {
+    if (!ctx.isNested && !snapshotTaken) {
+      store.pushSnapshot();
+      snapshotTaken = true;
+    }
+  };
+
+  const $sel = ctx.selfCell ? [ctx.selfCell] : store.getSelectedCells();
+  const $self = ctx.selfCell ?? $sel[0] ?? null;
+
+  const applyValueToCell = (
+    cell: DataObject,
+    value: unknown,
+    schema?: Partial<DataObject['schema']>
+  ) => {
+    cell.value = value;
+    cell.schema = {
+      type: schema?.type ?? (value === null ? 'string' : inferType(value)),
+      unit: schema?.unit !== undefined ? schema.unit : cell.schema.unit,
+    };
+    cell.updatedAt = Date.now();
+  };
+
+  const api = {
+    $sel,
+    $self,
+    data: store.data,
+    display: store.display,
+
+    // --- 定型値ヘルパー ---
+    utcNow: () => new Date().toISOString(),
+    now: () => {
+      const d = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    },
+    today: () => {
+      const d = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    },
+    unixNow: () => Math.floor(Date.now() / 1000),
+
+    // --- Undo / Redo ---
+    undo: () => {
+      const ok = store.undo();
+      if (!ok) return 'Nothing to undo.';
+      mutated = true;
+      skipSnapshot = true;
+      return 'Undo completed.';
+    },
+    redo: () => {
+      const ok = store.redo();
+      if (!ok) return 'Nothing to redo.';
+      mutated = true;
+      skipSnapshot = true;
+      return 'Redo completed.';
+    },
+
+    // --- セル参照・集計 ---
+    cell: (ref: string): DataObject => {
+      const id = store.normalizeId(ref);
+      return store.getOrCreateCell(id);
+    },
+
+    vals: (target: CellTarget = $sel) => store.resolveTargets(target).map((c) => c.value),
+
+    sum: (target: CellTarget = $sel) =>
+      store
+        .resolveTargets(target)
+        .reduce((acc, c) => (typeof c.value === 'number' ? acc + c.value : acc), 0),
+
+    avg: (target: CellTarget = $sel) => {
+      const nums = store
+        .resolveTargets(target)
+        .map((c) => c.value)
+        .filter((v): v is number => typeof v === 'number');
+      return nums.length === 0 ? 0 : nums.reduce((a, b) => a + b, 0) / nums.length;
+    },
+
+    // --- 単一 & 範囲の統一書き込み ---
+    set: (target: CellTarget, value: unknown, schema?: Partial<DataObject['schema']>) => {
+      const cells = store.resolveTargets(target);
+      if (cells.length === 0) return 'No target cells.';
+      ensureSnapshot();
+      for (const cell of cells) {
+        applyValueToCell(cell, value, schema);
+      }
+      mutated = true;
+      return cells.length === 1 ? cells[0] : `Set ${cells.length} cell(s).`;
+    },
+
+    map: (
+      target: CellTarget,
+      mapper: (val: any, idx: number, cell: DataObject) => unknown
+    ) => {
+      const cells = store.resolveTargets(target);
+      if (cells.length === 0) return 'No target cells.';
+      ensureSnapshot();
+      cells.forEach((cell, idx) => {
+        const nextVal = mapper(cell.value, idx, cell);
+        applyValueToCell(cell, nextVal);
+      });
+      mutated = true;
+      return `Mapped ${cells.length} cell(s).`;
+    },
+
+    update: (
+      target: CellTarget,
+      updater: (val: any, cell: DataObject, idx: number) => unknown
+    ) => {
+      const cells = store.resolveTargets(target);
+      if (cells.length === 0) return 'No target cells.';
+      ensureSnapshot();
+      cells.forEach((cell, idx) => {
+        const nextVal = updater(cell.value, cell, idx);
+        applyValueToCell(cell, nextVal);
+      });
+      mutated = true;
+      return `Updated ${cells.length} cell(s).`;
+    },
+
+    fill: (
+      target: CellTarget,
+      source: unknown[] | ((idx: number, cell: DataObject) => unknown)
+    ) => {
+      const cells = store.resolveTargets(target);
+      if (cells.length === 0) return 'No target cells.';
+      ensureSnapshot();
+      if (typeof source === 'function') {
+        cells.forEach((cell, idx) => {
+          applyValueToCell(cell, (source as (idx: number, cell: DataObject) => unknown)(idx, cell));
+        });
+      } else if (Array.isArray(source)) {
+        const count = Math.min(cells.length, source.length);
+        for (let i = 0; i < count; i++) {
+          applyValueToCell(cells[i]!, source[i]);
+        }
+      }
+      mutated = true;
+      return `Filled ${cells.length} cell(s).`;
+    },
+
+    seq: (target: CellTarget = $sel, start = 1, step = 1) => {
+      const cells = store.resolveTargets(target);
+      if (cells.length === 0) return 'No target cells.';
+      ensureSnapshot();
+      cells.forEach((cell, idx) => {
+        applyValueToCell(cell, start + idx * step, { type: 'number' });
+      });
+      mutated = true;
+      return `Generated sequence (${start}, step ${step}) for ${cells.length} cell(s).`;
+    },
+
+    clear: (target: CellTarget = $sel) => {
+      const cells = store.resolveTargets(target);
+      if (cells.length === 0) return 'No target cells.';
+      ensureSnapshot();
+      for (const cell of cells) {
+        delete store.data[cell.id];
+        delete store.display[cell.id];
+      }
+      mutated = true;
+      return `Cleared ${cells.length} cell(s).`;
+    },
+
+    // --- スキーマ・見た目操作（null渡しで個別プロパティ解除対応） ---
+    schema: (target: CellTarget, patch: { type?: DataObject['schema']['type']; unit?: string | null }) => {
+      const cells = store.resolveTargets(target);
+      if (cells.length === 0) return 'No target cells.';
+      ensureSnapshot();
+      cells.forEach((cell) => {
+        if (patch.type !== undefined) cell.schema.type = patch.type;
+        if (patch.unit === null) {
+          delete cell.schema.unit;
+        } else if (patch.unit !== undefined) {
+          cell.schema.unit = patch.unit;
+        }
+        cell.updatedAt = Date.now();
+      });
+      mutated = true;
+      return `Updated schema for ${cells.length} cell(s).`;
+    },
+
+    style: (
+      target: CellTarget,
+      patch: { bgColor?: string | null; textColor?: string | null; format?: string | null }
+    ) => {
+      const cells = store.resolveTargets(target);
+      if (cells.length === 0) return 'No target cells.';
+      ensureSnapshot();
+      cells.forEach((cell) => {
+        const prev = store.display[cell.id] ?? { cellId: cell.id };
+        const next: DisplayObject = { ...prev };
+        if (patch.bgColor === null) delete next.bgColor;
+        else if (patch.bgColor !== undefined) next.bgColor = patch.bgColor;
+
+        if (patch.textColor === null) delete next.textColor;
+        else if (patch.textColor !== undefined) next.textColor = patch.textColor;
+
+        if (patch.format === null) delete next.format;
+        else if (patch.format !== undefined) next.format = patch.format;
+
+        store.display[cell.id] = next;
+      });
+      mutated = true;
+      return `Updated style for ${cells.length} cell(s).`;
+    },
+
+    rule: (target: CellTarget, ruleExpr: string | null) => {
+      const cells = store.resolveTargets(target);
+      ensureSnapshot();
+      cells.forEach((cell) => {
+        const prev = store.display[cell.id] ?? { cellId: cell.id };
+        if (ruleExpr === null) {
+          delete prev.styleRule;
+        } else {
+          prev.styleRule = ruleExpr;
+        }
+        store.display[cell.id] = prev;
+      });
+      mutated = true;
+      return ruleExpr
+        ? `Dynamic style rule applied to ${cells.length} cell(s).`
+        : `Dynamic style rule cleared for ${cells.length} cell(s).`;
+    },
+
+    // --- リアクティブセル設定 ---
+    reactive: (target: CellTarget, macroName: string | null) => {
+      const cells = store.resolveTargets(target);
+      if (macroName !== null) {
+        const m = store.db.getMacro(macroName);
+        if (!m) throw new Error(`Macro '${macroName}' does not exist. Create it first.`);
+      }
+      ensureSnapshot();
+      cells.forEach((cell) => {
+        if (macroName === null) {
+          delete cell.reactiveMacro;
+        } else {
+          cell.reactiveMacro = macroName;
+        }
+        cell.updatedAt = Date.now();
+      });
+      mutated = true;
+      return macroName
+        ? `Bound reactive macro '${macroName}' to ${cells.length} cell(s).`
+        : `Unbound reactive macro from ${cells.length} cell(s).`;
+    },
+
+    reactiveFromHistory: (target: CellTarget, macroName: string, historyIds: number[]) => {
+      const cells = store.resolveTargets(target);
+      const entries = store.db.getHistoryByIds(historyIds);
+      if (entries.length === 0) {
+        throw new Error(`No history found for IDs: ${historyIds.join(', ')}`);
+      }
+      ensureSnapshot();
+      const combinedCode = entries.map((e) => e.command).join(';\n');
+      store.db.saveMacro(macroName, combinedCode, 'Created from history for reactive cell');
+      cells.forEach((cell) => {
+        cell.reactiveMacro = macroName;
+        cell.updatedAt = Date.now();
+      });
+      mutated = true;
+      return `Created macro '${macroName}' & bound to ${cells.length} reactive cell(s).`;
+    },
+
+    // --- ダッシュボード操作 ---
+    chart: (title: string, type: 'bar' | 'line', labelRange: string, valueRange: string) => {
+      const widget: ChartWidget = {
+        id: `chart_${Date.now()}`,
+        title,
+        type,
+        labelRange,
+        valueRange,
+      };
+      store.db.saveChart(widget);
+      store.charts = store.db.loadAll().charts;
+      mutated = true;
+      skipSnapshot = true;
+      return `Chart '${title}' (${type}) added to dashboard.`;
+    },
+
+    kpi: (title: string, valueRange: string) => {
+      const widget: ChartWidget = {
+        id: `kpi_${Date.now()}`,
+        title,
+        type: 'kpi',
+        valueRange,
+      };
+      store.db.saveChart(widget);
+      store.charts = store.db.loadAll().charts;
+      mutated = true;
+      skipSnapshot = true;
+      return `KPI '${title}' (${valueRange}) added to dashboard.`;
+    },
+
+    charts: () => {
+      if (store.charts.length === 0) return 'No charts on dashboard.';
+      return store.charts
+        .map(
+          (c) =>
+            `• [${c.type.toUpperCase()}] ${c.title} (${c.labelRange ? `${c.labelRange} -> ` : ''}${c.valueRange})`
+        )
+        .join('\n');
+    },
+
+    delChart: (titleOrId: string) => {
+      const ok = store.db.deleteChart(titleOrId);
+      if (ok) {
+        store.charts = store.db.loadAll().charts;
+        mutated = true;
+        skipSnapshot = true;
+        return `Chart '${titleOrId}' removed.`;
+      }
+      return `Chart '${titleOrId}' not found.`;
+    },
+
+    clearCharts: () => {
+      store.db.clearCharts();
+      store.charts = [];
+      mutated = true;
+      skipSnapshot = true;
+      return 'All dashboard widgets cleared.';
+    },
+
+    // --- 履歴・マクロ管理 ---
+    history: (limit = 20) => {
+      const entries = store.db.getRecentHistory(limit);
+      if (entries.length === 0) return 'No history.';
+      return entries.map((e) => `[${e.id}] ${e.command}`).join('\n');
+    },
+
+    macro: (name: string, code: string, description = '') => {
+      store.db.saveMacro(name, code, description);
+      return `Macro '${name}' saved.`;
+    },
+
+    macroFromHistory: (name: string, historyIds: number[], description = '') => {
+      const entries = store.db.getHistoryByIds(historyIds);
+      if (entries.length === 0) {
+        throw new Error(`No history found for IDs: ${historyIds.join(', ')}`);
+      }
+      const combinedCode = entries.map((e) => e.command).join(';\n');
+      store.db.saveMacro(name, combinedCode, description);
+      return `Macro '${name}' created from ${entries.length} command(s):\n${combinedCode}`;
+    },
+
+    run: (name: string) => {
+      const m = store.db.getMacro(name);
+      if (!m) throw new Error(`Macro '${name}' not found.`);
+      ensureSnapshot();
+      const res = evaluateCommand(m.code, store, { ...ctx, isNested: true });
+      if (res.mutated) mutated = true;
+      if (res.isError) throw new Error(res.output.trim());
+      return res.output.trim();
+    },
+
+    macros: () => {
+      const list = store.db.listMacros();
+      if (list.length === 0) return 'No macros registered.';
+      return list
+        .map(
+          (m) =>
+            `• ${m.name}${m.description ? ` (${m.description})` : ''}\n    ${m.code.replace(/\n/g, '\n    ')}`
+        )
+        .join('\n');
+    },
+
+    delMacro: (name: string) => {
+      const ok = store.db.deleteMacro(name);
+      return ok ? `Macro '${name}' deleted.` : `Macro '${name}' not found.`;
+    },
+    
+// --- CSV 入出力コマンド ---
+    importCsv: (csvText: string, startRef?: string) => {
+      ensureSnapshot();
+      let startCol = store.currentSelection?.start.col ?? 0;
+      let startRow = store.currentSelection?.start.row ?? 0;
+      if (startRef) {
+        const norm = store.normalizeId(startRef);
+        const [c, r] = norm.split(':').map(Number);
+        startCol = c ?? 0;
+        startRow = r ?? 0;
+      }
+      const stats = store.importCsvText(csvText, startCol, startRow);
+      mutated = true;
+      return `Imported ${stats.rows} row(s) x ${stats.cols} col(s) at [${startCol}:${startRow}].`;
+    },
+
+    exportCsv: (selectionOnly = false) => {
+      return store.exportCsvText(selectionOnly ? store.currentSelection : null, false);
+    },
+  };
+  
+  try {
+    const keys = Object.keys(api);
+    const values = Object.values(api);
+
+    let fnBody = command.trim();
+    if (!fnBody.includes(';') && !fnBody.includes('\n') && !fnBody.startsWith('return ')) {
+      fnBody = `return (${fnBody});`;
+    }
+
+    const evaluator = new Function(...keys, fnBody);
+    const rawResult = evaluator(...values);
+
+    const formatted =
+      rawResult === undefined
+        ? 'undefined'
+        : typeof rawResult === 'string'
+        ? rawResult
+        : inspect(rawResult, { colors: true, depth: 3 });
+
+    return {
+      output: formatted.replace(/\r?\n/g, '\r\n') + '\r\n',
+      isError: false,
+      mutated,
+      skipSnapshot,
+    };
+  } catch (err: any) {
+    try {
+      const keys = Object.keys(api);
+      const values = Object.values(api);
+      const stmtEvaluator = new Function(...keys, command);
+      const rawResult = stmtEvaluator(...values);
+      const formatted =
+        rawResult === undefined
+          ? 'OK'
+          : typeof rawResult === 'string'
+          ? rawResult
+          : inspect(rawResult, { colors: true, depth: 3 });
+
+      return {
+        output: formatted.replace(/\r?\n/g, '\r\n') + '\r\n',
+        isError: false,
+        mutated,
+        skipSnapshot,
+      };
+    } catch (finalErr: any) {
+      return {
+        output: `Error: ${finalErr.message}\r\n`,
+        isError: true,
+        mutated: false,
+      };
+    }
+  }
+}
