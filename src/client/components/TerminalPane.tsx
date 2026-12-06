@@ -1,49 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { BUILTIN_VARS, COMMAND_REGISTRY } from '../../shared/commandRegistry';
+import { highlightToAnsi } from '../../shared/lexer';
 
 interface TerminalPaneProps {
   onCommand: (cmd: string) => void;
   outputStream: { id: number; text: string; isError?: boolean } | null;
   initialHistory?: string[];
+  namedRanges?: Record<string, string>;
 }
-
-// ClearCell 組み込みコマンド・変数一覧（Tab補完候補）
-const COMMAND_CANDIDATES = [
-  '$sel',
-  '$self',
-  'set(',
-  'map(',
-  'fill(',
-  'seq(',
-  'clear(',
-  'vals(',
-  'sum(',
-  'avg(',
-  'cell(',
-  'schema(',
-  'style(',
-  'rule(',
-  'reactive(',
-  'reactiveFromHistory(',
-  'macro(',
-  'macroFromHistory(',
-  'run(',
-  'macros()',
-  'delMacro(',
-  'history()',
-  'undo()',
-  'redo()',
-  'utcNow()',
-  'now()',
-  'today()',
-  'unixNow()',
-  'chart(',
-  'kpi(',
-  'charts()',
-  'delChart(',
-  'clearCharts()',
-];
 
 const AUTO_PAIRS: Record<string, string> = {
   '(': ')',
@@ -77,6 +43,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onCommand,
   outputStream,
   initialHistory = [],
+  namedRanges,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -84,6 +51,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   // 文字配列（コードポイント単位）とキャレット位置（0 〜 chars.length）
   const charsRef = useRef<string[]>([]);
   const cursorRef = useRef<number>(0);
+  const candidatesRef = useRef<string[]>([]);
+  useEffect(() => {
+    const dynamicVars = Object.keys(namedRanges ?? {}).map((k) => `$${k}`);
+    candidatesRef.current = [
+      ...BUILTIN_VARS,
+      ...dynamicVars,
+      ...COMMAND_REGISTRY.map((c) => c.insertText),
+    ];
+  }, [namedRanges]);
 
   // コマンド履歴
   const historyRef = useRef<string[]>([]);
@@ -138,7 +114,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         return;
       }
       const word = match[1]!;
-      const matched = COMMAND_CANDIDATES.filter(
+      const matched = candidatesRef.current.filter(
         (c) => c.toLowerCase().startsWith(word.toLowerCase()) && c !== word
       );
       setSuggestions(matched.slice(0, 8));
@@ -151,10 +127,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         tabStateRef.current = null;
         updateSuggestions();
       }
-      const fullText = charsRef.current.join('');
+      const rawText = charsRef.current.join('');
+      const highlightedText = highlightToAnsi(rawText);
       const leftWidth = getVisualWidth(charsRef.current.slice(0, cursorRef.current));
-      const targetCol = PROMPT_VISUAL_LEN + leftWidth + 1; // ANSI CHA (\x1b[<n>G) は1始まり
-      term.write(`\r\x1b[2K${PROMPT}${fullText}\x1b[${targetCol}G`);
+      const targetCol = PROMPT_VISUAL_LEN + leftWidth + 1;
+      term.write(`\r\x1b[2K${PROMPT}${highlightedText}\x1b[${targetCol}G`);
     };
 
     // 指定文字列を現在のキャレット位置へ挿入する
@@ -311,7 +288,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           const match = before.match(/([a-zA-Z_$][a-zA-Z0-9_$]*)$/);
           if (!match) return;
           const word = match[1]!;
-          const matches = COMMAND_CANDIDATES.filter((c) =>
+          const matches = candidatesRef.current.filter((c) =>
             c.toLowerCase().startsWith(word.toLowerCase())
           );
           if (matches.length === 0) return;

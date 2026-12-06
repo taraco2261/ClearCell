@@ -1,6 +1,7 @@
 import { inspect } from 'node:util';
 import type { ChartWidget, DataObject, DisplayObject } from '../shared/types';
 import type { CellTarget, ClearCellStore } from './store';
+import type { COMMAND_REGISTRY } from '../shared/commandRegistry';
 
 export interface EvalResult {
   output: string;
@@ -53,6 +54,14 @@ export function evaluateCommand(
     };
     cell.updatedAt = Date.now();
   };
+
+  const namedRangeProps: Record<string, DataObject[]> = {};
+  for (const [name, expr] of Object.entries(store.namedRanges)) {
+    Object.defineProperty(namedRangeProps, `$${name}`, {
+      enumerable: true,
+      get: () => store.resolveTargets(expr),
+    });
+  }
 
   const api = {
     $sel,
@@ -422,6 +431,76 @@ export function evaluateCommand(
 
     exportCsv: (selectionOnly = false) => {
       return store.exportCsvText(selectionOnly ? store.currentSelection : null, false);
+    },
+
+    open: (dbPath: string) => {
+      if (!dbPath || typeof dbPath !== 'string') throw new Error('open(path): ファイルパスを指定してください');
+      store.openDatabase(dbPath, false);
+      mutated = true;
+      skipSnapshot = true;
+      return `Opened DB: ${store.db.dbPath}`;
+    },
+
+    db: () => `Current DB: ${store.db.dbPath}`,
+
+    snapshot: (label: string) => {
+      if (!label) throw new Error('snapshot(label): スナップショット名を指定してください');
+      const path = store.db.createSnapshot(label);
+      return `Snapshot saved: ${label} (${path})`;
+    },
+
+    restore: (label: string) => {
+      if (!store.restoreSnapshot(label)) throw new Error(`Snapshot '${label}' not found.`);
+      mutated = true;
+      skipSnapshot = true;
+      return `Restored snapshot: ${label}`;
+    },
+
+    snapshots: () => {
+      const list = store.db.listSnapshots();
+      return list.length === 0 ? 'No snapshots.' : `Snapshots: ${list.join(', ')}`;
+    },
+
+    // --- 名前付きレンジ（永続変数） ---
+    def: (name: string, rangeExpr?: string, description = '') => {
+      if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) {
+        throw new Error('def(name, range?): 変数名は英数字とアンダースコアのみ使用できます');
+      }
+      const expr = rangeExpr ?? store.selectionToA1Range();
+      if (!expr) throw new Error('範囲を指定するか、グリッド上でセルを選択してください');
+      store.db.saveNamedRange(name, expr, description);
+      store.namedRanges[name] = expr;
+      mutated = true;
+      skipSnapshot = true;
+      return `Defined $${name} = ${expr}`;
+    },
+
+    undef: (name: string) => {
+      const key = name.startsWith('$') ? name.slice(1) : name;
+      if (!store.db.deleteNamedRange(key)) throw new Error(`$${key} is not defined.`);
+      delete store.namedRanges[key];
+      mutated = true;
+      skipSnapshot = true;
+      return `Removed $${key}`;
+    },
+    
+    defs: () => {
+      const entries = store.db.listNamedRanges();
+      if (entries.length === 0) return 'No named ranges defined.';
+      return entries.map((e) => `$${e.name} = ${e.rangeExpr}${e.description ? ` (${e.description})` : ''}`).join('\n');
+    },
+
+    // --- 監査ログ ---
+    audit: (limit = 20) => {
+      const logs = store.db.getAuditLogs(limit);
+      if (logs.length === 0) return 'No audit logs.';
+      return logs
+        .map((l) => `[${new Date(l.executedAt).toLocaleString()}] ${l.command} -> ${l.summary}`)
+        .join('\n');
+    },
+
+    help: () =>{
+      COMMAND_REGISTRY.map((c) => `${c.insertText.padEnd(22)} - ${c.description}`).join('\n')
     },
   };
   

@@ -8,7 +8,8 @@
     "dev:server": "bun --watch ./src/server/index.ts",
     "dev:client": "vite",
     "build": "vite build",
-    "start": "bun ./src/server/index.ts"
+    "start": "bun ./src/server/index.ts",
+    "sync:drive": "powershell -ExecutionPolicy Bypass -File ./scripts/sync-gdrive.ps1"
   },
   "devDependencies": {
     "@types/bun": "latest",

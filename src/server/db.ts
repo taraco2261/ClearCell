@@ -1,13 +1,138 @@
 import { Database } from 'bun:sqlite';
-import type { ChartWidget, DataObject, DisplayObject, HistoryEntry, MacroEntry } from '../shared/types';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
+import { basename, dirname, extname, join, resolve } from 'node:path';
+import type {
+  AuditLogEntry,
+  ChartWidget,
+  DataObject,
+  DisplayObject,
+  HistoryEntry,
+  MacroEntry,
+  NamedRangeEntry,
+} from '../shared/types';
 
 export class ClearCellDB {
   private db: Database;
+  public readonly dbPath: string;
 
-  constructor(dbPath = './clearcell.db') {
-    this.db = new Database(dbPath, { create: true });
+  constructor(dbPath = './clearcell.db', options: { autoBackup?: boolean } = { autoBackup: true }) {
+    this.dbPath = resolve(dbPath);
+    const parentDir = dirname(this.dbPath);
+    if (!existsSync(parentDir)) {
+      mkdirSync(parentDir, { recursive: true });
+    }
+
+    if (options.autoBackup && existsSync(this.dbPath)) {
+      this.createAutoBackup();
+    }
+
+    this.db = new Database(this.dbPath, { create: true });
     this.db.run('PRAGMA journal_mode = WAL;');
+    this.db.run('PRAGMA synchronous = NORMAL;');
+    this.db.run('PRAGMA wal_autocheckpoint = 1000;'); // 1000ページ(約4MB)ごとに自動チェックポイント
     this.initSchema();
+  }
+
+  public close() {
+    try {
+      const result = this.db.query('PRAGMA wal_checkpoint(TRUNCATE);').get() as
+        | { busy: number; log: number; checkpointed: number }
+        | undefined;
+
+      if (result && result.busy !== 0) {
+        console.warn(
+          `[ClearCellDB:close] WAL checkpoint blocked (busy=${result.busy}, log=${result.log}, checkpointed=${result.checkpointed}) on ${this.dbPath}`
+        );
+      }
+    } catch (error) {
+      const err = error as Error & { code?: string; errno?: number };
+      console.error(
+        `[ClearCellDB:close] Failed to run wal_checkpoint(TRUNCATE) on ${this.dbPath}:`,
+        {
+          name: err.name,
+          code: err.code,
+          errno: err.errno,
+          message: err.message,
+          cause: err.cause,
+        }
+      );
+    } finally {
+      try {
+        this.db.close();
+      } catch (closeErr) {
+        console.error(`[ClearCellDB:close] Failed to close Database handle on ${this.dbPath}:`, closeErr);
+      }
+    }
+  }
+
+  private createAutoBackup(maxGenerations = 10) {
+    try {
+      const dir = join(dirname(this.dbPath), '.clearcell_backups');
+      if (!existsSync(dir)) {
+        mkdirSync(dir, { recursive: true });
+      }
+      const ext = extname(this.dbPath) || '.db';
+      const base = basename(this.dbPath, ext);
+      const d = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+      const backupFile = join(dir, `${base}_${stamp}${ext}`);
+      copyFileSync(this.dbPath, backupFile);
+
+      // 古いバックアップをローテーション削除
+      const files = readdirSync(dir)
+        .filter((f) => f.startsWith(`${base}_`) && f.endsWith(ext))
+        .sort();
+      while (files.length > maxGenerations) {
+        const oldest = files.shift();
+        if (oldest) unlinkSync(join(dir, oldest));
+      }
+    } catch (error) {
+      const err = error as Error & { code?: string };
+      console.warn(`[ClearCellDB:createAutoBackup] Skipped backup for ${this.dbPath}:`, {
+        code: err.code,
+        message: err.message,
+        cause: err.cause,
+      });
+    }
+  }
+
+  public createSnapshot(label: string): string {
+    const safeLabel = label.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const dir = join(dirname(this.dbPath), '.clearcell_snapshots');
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true });
+    }
+    const ext = extname(this.dbPath) || '.db';
+    const base = basename(this.dbPath, ext);
+    const snapPath = join(dir, `${base}__${safeLabel}${ext}`);
+    if (existsSync(snapPath)) {
+      unlinkSync(snapPath);
+    }
+    // SQLite標準のVACUUM INTOで整合性の取れた単一DBコピーを出力
+    const escapedPath = snapPath.replace(/'/g, "''");
+    this.db.run(`VACUUM INTO '${escapedPath}';`);
+    return snapPath;
+  }
+
+  public listSnapshots(): string[] {
+    const dir = join(dirname(this.dbPath), '.clearcell_snapshots');
+    if (!existsSync(dir)) return [];
+    const ext = extname(this.dbPath) || '.db';
+    const base = basename(this.dbPath, ext);
+    const prefix = `${base}__`;
+    return readdirSync(dir)
+      .filter((f) => f.startsWith(prefix) && f.endsWith(ext))
+      .map((f) => f.slice(prefix.length, -ext.length));
+  }
+
+  public getSnapshotPath(label: string): string | null {
+    const safeLabel = label.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const dir = join(dirname(this.dbPath), '.clearcell_snapshots');
+    const ext = extname(this.dbPath) || '.db';
+    const base = basename(this.dbPath, ext);
+    const snapPath = join(dir, `${base}__${safeLabel}${ext}`);
+    return existsSync(snapPath) ? snapPath : null;
   }
 
   private initSchema() {
@@ -58,12 +183,31 @@ export class ClearCellDB {
         updated_at INTEGER NOT NULL
       );
     `);
+
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS named_ranges (
+        name TEXT PRIMARY KEY,
+        range_expr TEXT NOT NULL,
+        description TEXT,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        command TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        executed_at INTEGER NOT NULL
+      );
+    `);
   }
 
   public loadAll(): {
     data: Record<string, DataObject>;
     display: Record<string, DisplayObject>;
     charts: ChartWidget[];
+    namedRanges: NamedRangeEntry[];
   } {
     const data: Record<string, DataObject> = {};
     const display: Record<string, DisplayObject> = {};
@@ -104,8 +248,9 @@ export class ClearCellDB {
       .all() as { config_json: string }[];
 
     const charts = chartRows.map((r) => JSON.parse(r.config_json) as ChartWidget);
+    const namedRanges = this.listNamedRanges();
 
-    return { data, display, charts };
+    return { data, display, charts, namedRanges };
   }
 
   public saveAll(
@@ -154,8 +299,57 @@ export class ClearCellDB {
     });
 
     transaction();
+    try {
+      this.db.run('PRAGMA wal_checkpoint(PASSIVE);');
+    } catch (error) {
+      console.warn(`[ClearCellDB:saveAll] Passive WAL checkpoint warning on ${this.dbPath}:`, error);
+    }
   }
 
+  // --- 名前付きレンジ（永続変数） ---
+  public saveNamedRange(name: string, rangeExpr: string, description = '') {
+    this.db
+      .prepare(`
+        INSERT INTO named_ranges (name, range_expr, description, updated_at)
+        VALUES ($name, $expr, $desc, $now)
+        ON CONFLICT(name) DO UPDATE SET
+          range_expr = excluded.range_expr,
+          description = excluded.description,
+          updated_at = excluded.updated_at;
+      `)
+      .run({ $name: name, $expr: rangeExpr, $desc: description, $now: Date.now() });
+  }
+
+  public listNamedRanges(): NamedRangeEntry[] {
+    return this.db
+      .query(
+        'SELECT name, range_expr as rangeExpr, description, updated_at as updatedAt FROM named_ranges ORDER BY name ASC'
+      )
+      .all() as NamedRangeEntry[];
+  }
+
+  public deleteNamedRange(name: string): boolean {
+    const res = this.db.prepare('DELETE FROM named_ranges WHERE name = $name').run({ $name: name });
+    return res.changes > 0;
+  }
+
+  // --- 監査ログ ---
+  public appendAuditLog(command: string, summary: string) {
+    this.db
+      .prepare('INSERT INTO audit_logs (command, summary, executed_at) VALUES ($cmd, $sum, $now)')
+      .run({ $cmd: command, $sum: summary, $now: Date.now() });
+  }
+
+  public getAuditLogs(limit = 30): AuditLogEntry[] {
+    const rows = this.db
+      .query(
+        'SELECT id, command, summary, executed_at as executedAt FROM audit_logs ORDER BY id DESC LIMIT $limit'
+      )
+      .all({ $limit: limit }) as AuditLogEntry[];
+    return rows.reverse();
+  }
+
+  // --- チャート / 履歴 / マクロ（既存メソッド） ---
   public saveChart(widget: ChartWidget) {
     this.db
       .prepare(`

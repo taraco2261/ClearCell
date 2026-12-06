@@ -48,6 +48,20 @@ export interface MacroEntry {
   updatedAt: number;
 }
 
+export interface NamedRangeEntry {
+  name: string;
+  rangeExpr: string;
+  description?: string;
+  updatedAt: number;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  command: string;
+  summary: string;
+  executedAt: number;
+}
+
 export type ClientMessage =
   | { type: 'SELECT_RANGE'; range: CellRange | null }
   | { type: 'EXEC_COMMAND'; command: string }
@@ -57,9 +71,11 @@ export type ClientMessage =
 export type ServerMessage =
   | {
       type: 'SYNC_STATE';
+      dbPath: string;
       data: Record<string, DataObject>;
       display: Record<string, DisplayObject>;
       charts?: ChartWidget[];
+      namedRanges?: Record<string, string>;
       history?: string[];
       canUndo?: boolean;
       canRedo?: boolean;

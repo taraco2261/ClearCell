@@ -33,7 +33,10 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 # Finder (MacOS) folder config
 .DS_Store
 
-
+# Local db
 .db
 .db-shm
 .db-wal
+
+# Drive sync script
+sync-gdrive.ps1

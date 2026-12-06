@@ -4,8 +4,11 @@ import type { ClientMessage } from '../shared/types';
 import { ClearCellStore } from './store';
 import { evaluateCommand } from './evaluator';
 
+
 const app = new Hono();
-const store = new ClearCellStore('./clearcell.db');
+const cliDbArg = Bun.argv.slice(2).find((arg) => !arg.startsWith('-'));
+const initialDbPath = cliDbArg || process.env.CLEARCELL_DB || './clearcell.db';
+const store = new ClearCellStore(initialDbPath);
 
 app.use('/*', serveStatic({ root: './dist' }));
 
@@ -34,6 +37,8 @@ function sendSync(ws: any, includeHistory = false) {
       charts: store.charts,
       canUndo: store.canUndo,
       canRedo: store.canRedo,
+      dbPath: store.db.dbPath,
+      namedRanges: store.namedRanges,
       ...(includeHistory
         ? { history: store.db.getRecentHistory(50).map((h) => h.command) }
         : {}),
@@ -142,6 +147,7 @@ const server = Bun.serve({
         if (result.mutated) {
           store.persist();
           sendSync(ws);
+          store.db.appendAuditLog(msg.command, result.output.trim());
         }
 
         ws.send(
