@@ -64,6 +64,7 @@ export function evaluateCommand(
   }
 
   const api = {
+    ...namedRangeProps,
     $sel,
     $self,
     data: store.data,
