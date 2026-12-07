@@ -1,7 +1,7 @@
 import { inspect } from 'node:util';
 import type { ChartWidget, DataObject, DisplayObject } from '../shared/types';
 import type { CellTarget, ClearCellStore } from './store';
-import type { COMMAND_REGISTRY } from '../shared/commandRegistry';
+import { COMMAND_REGISTRY } from '../shared/commandRegistry';
 
 export interface EvalResult {
   output: string;
@@ -500,7 +500,7 @@ export function evaluateCommand(
     },
 
     help: () =>{
-      COMMAND_REGISTRY.map((c) => `${c.insertText.padEnd(22)} - ${c.description}`).join('\n')
+      return COMMAND_REGISTRY.map((c) => `${c.insertText.padEnd(22)} - ${c.description}`).join('\n');
     },
   };
   
