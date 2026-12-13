@@ -1,16 +1,54 @@
 import { Hono } from 'hono';
 import { serveStatic } from '@hono/bun';
+import { EMBEDDED_ASSETS } from './embeddedAssets';
 import type { ClientMessage } from '../shared/types';
 import { ClearCellStore } from './store';
 import { evaluateCommand } from './evaluator';
 
 
 const app = new Hono();
-const cliDbArg = Bun.argv.slice(2).find((arg) => !arg.startsWith('-'));
+const rawArgs = Bun.argv.slice(2);
+if (rawArgs.includes('-h') || rawArgs.includes('--help')) {
+  console.log(`Usage: clearcell [db-path] [--port <number>] [--no-open]`);
+  process.exit(0);
+}
+if (rawArgs.includes('-v') || rawArgs.includes('--version')) {
+  console.log('ClearCell v0.4.0');
+  process.exit(0);
+}
+
+let port = Number(process.env.PORT || 3000);
+let noOpen = rawArgs.includes('--no-open');
+let cliDbArg: string | undefined;
+
+for (let i = 0; i < rawArgs.length; i++) {
+  const arg = rawArgs[i]!;
+  if (arg === '--port' && rawArgs[i + 1]) {
+    port = Number(rawArgs[++i]);
+  } else if (arg.startsWith('--port=')) {
+    port = Number(arg.split('=')[1]);
+  } else if (!arg.startsWith('-')) {
+    cliDbArg = arg;
+  }
+}
+
 const initialDbPath = cliDbArg || process.env.CLEARCELL_DB || './clearcell.db';
 const store = new ClearCellStore(initialDbPath);
 
-app.use('/*', serveStatic({ root: './dist' }));
+// 埋め込みアセットがあればメモリから配信（単一バイナリ用）、なければ開発用 ./dist を配信
+if (Object.keys(EMBEDDED_ASSETS).length > 0) {
+  app.get('/*', (c) => {
+    const reqPath = c.req.path === '/' ? '/index.html' : c.req.path;
+    const asset = EMBEDDED_ASSETS[reqPath] ?? EMBEDDED_ASSETS['/index.html'];
+    if (!asset) return c.text('Not Found', 404);
+    const bytes = Buffer.from(asset.b64, 'base64');
+    return new Response(bytes, {
+      headers: { 'Content-Type': asset.mime },
+    });
+  });
+} else {
+  app.use('/*', serveStatic({ root: './dist' }));
+}
 
 function parseUserInput(
   raw: string,
@@ -47,7 +85,7 @@ function sendSync(ws: any, includeHistory = false) {
 }
 
 const server = Bun.serve({
-  port: 3000,
+  port,
   fetch(req, server) {
     const url = new URL(req.url);
     if (url.pathname === '/ws') {
@@ -163,3 +201,24 @@ const server = Bun.serve({
 });
 
 console.log(`ClearCell Server running at http://localhost:${server.port}`);
+
+const url = `http://localhost:${server.port}`;
+console.log(`ClearCell Server running at ${url}`);
+console.log(`Database: ${store.db.dbPath}`);
+
+if (!noOpen && Object.keys(EMBEDDED_ASSETS).length > 0) {
+  const opener =
+    process.platform === 'win32'
+      ? ['cmd', '/c', 'start', '', url]
+      : process.platform === 'darwin'
+      ? ['open', url]
+      : ['xdg-open', url];
+  Bun.spawn(opener, { stdout: 'ignore', stderr: 'ignore' });
+}
+
+const shutdown = () => {
+  store.db.close();
+  process.exit(0);
+};
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

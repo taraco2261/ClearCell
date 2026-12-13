@@ -9,7 +9,9 @@
     "dev:client": "vite",
     "build": "vite build",
     "start": "bun ./src/server/index.ts",
-    "sync:drive": "powershell -ExecutionPolicy Bypass -File ./scripts/sync-gdrive.ps1"
+    "sync:drive": "powershell -ExecutionPolicy Bypass -File ./scripts/sync-gdrive.ps1",
+    "embed": "bun ./scripts/embed-assets.ts",
+    "compile:win": "bun run build && bun run embed && bun build --compile --minify ./src/server/index.ts --outfile ./release/clearcell.exe"
   },
   "devDependencies": {
     "@types/bun": "latest",
