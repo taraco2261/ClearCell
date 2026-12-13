@@ -1,110 +1,103 @@
 # ClearCell
 
-A formula-free, terminal-driven spreadsheet application built on a strict separation between **Data Objects** and **Display Objects**.
-
-ClearCell eliminates the hidden dependency hell and fragile cell formatting of traditional spreadsheets. Instead of embedding formulas inside cells, you select cell ranges visually on a high-speed grid and manipulate pure typed data via an integrated TypeScript/JavaScript terminal, macros, and a decoupled real-time dashboard.
+数式セルを廃止し、**データ層・表示層・操作（ターミナルコマンド＆パイプライン）**を明確に分離した、ローカル完結型のプログラマブル・スプレッドシートツールです。
 
 ---
 
-## Core Philosophy
+## 主な特徴
 
-1. **Strict Separation of Data and Display**
-   - **DataObject**: Holds only raw typed values (`number`, `string`, `boolean`, `date`, `json`), schema metadata (e.g., `unit`), and per-cell `updatedAt` timestamps.
-   - **DisplayObject**: Holds visual styling (`bgColor`, `textColor`, `format`) and value-driven dynamic style rules (`styleRule`). Changing appearance never corrupts underlying data types.
-2. **Formula-Free & Terminal-Driven**
-   - Cells never store formulas. Calculations, bulk transformations (`map`, `fill`, `seq`), and aggregations (`sum`, `avg`) are executed explicitly from the integrated terminal against the active GUI selection (`$sel`).
-3. **Loop-Free Reactive Cells**
-   - Cells can be bound to named macros (`reactiveMacro`) that trigger **strictly on direct user edits** in the GUI. Programmatic updates from terminals or macros do not re-trigger hooks, making infinite calculation loops structurally impossible.
-4. **Decoupled Dashboard Layer**
-   - Charts (`bar`, `line`) and KPI cards subscribe to the data store as a read-only view layer, updating automatically when data changes.
-
----
-
-## Features
-
-- **High-Speed Grid**: Powered by Glide Data Grid with range selection (`$sel`), direct cell editing, visual reactive badges, and dynamic value-based styling.
-- **Integrated Terminal (`xterm.js`)**:
-  - Real-time binding of GUI selection to `$sel` (`DataObject[]`).
-  - Command history persistence (`Up`/`Down` arrows) and macro creation directly from history IDs (`macroFromHistory`, `reactiveFromHistory`).
-  - Tab-cycling IntelliSense for built-in commands and auto-closing brackets/quotes.
-  - PowerShell-style right-click copy/paste and full horizontal caret navigation.
-- **Persistence & Undo/Redo**:
-  - Automatic persistence to local SQLite (`bun:sqlite` in WAL mode) preserving individual cell `updatedAt` timestamps.
-  - 20-step state snapshot Undo/Redo (`undo()`, `redo()`, and toolbar controls).
-- **CSV Interoperability**:
-  - RFC 4180 compliant parser/serializer with UTF-8 BOM support and automatic schema type inference on import.
+* **データと表示の完全分離（Separation of Concerns）**
+  * セルの「値・型スキーマ・リアクティブ式（`data_cells`）」と「背景色・文字色・書式・ロック状態（`display_cells`）」を独立して管理します。
+* **JavaScript 式評価 ＆ `|>` ストリームパイプライン**
+  * 統合ターミナル（xterm.js）から選択範囲（`$sel`）や名前付きレンジに対して JS 式や `|>` パイプラインを実行し、フィルタ・変換・集計・一括書き込みを行えます。
+* **業務利用を見据えた安全設計**
+  * **SQLite WAL モード ＋ 自動チェックポイント:** 起動時の世代別自動バックアップ（直近10世代ローテーション）、`VACUUM INTO` による任意ラベルのスナップショット作成・復元（`snapshot` / `restore`）。
+  * **書き込み保護 ＆ 監査ログ:** セル範囲の読み取り専用ロック（`lock` / `unlock`）、100セル超の一括変更ガード（`--force` で解除）、変更操作の監査ログ記録（`audit`）。
+* **シンタックスハイライト ＆ 動的補完**
+  * レインボー括弧（ネスト深さ別の色分け）、コマンド・変数・文字列・数値のリアルタイム色分けと、`COMMAND_REGISTRY` 連動の Tab 補完を備えています。
+* **単体バイナリ化（`.exe`）＆ 任意 DB 切り替え**
+  * CLI 引数またはターミナルの `open("path/to/file.db")` でプロジェクトごとの SQLite DB を瞬時に切り替えられます。
 
 ---
 
-## Tech Stack
+## セットアップと起動
 
-- **Runtime & Server**: [Bun](https://bun.sh/), [Hono](https://hono.dev/) (`@hono/bun`), WebSockets, `bun:sqlite`
-- **Frontend**: React, Vite, [Glide Data Grid](https://grid.glideapps.com/), [xterm.js](https://xtermjs.org/)
-- **Language**: End-to-end TypeScript
-
----
-
-## Getting Started
-
-### Prerequisites
-- [Bun](https://bun.sh/) installed on your system.
-
-### Installation
-
+### 開発モードで起動
 ```bash
-git clone <your-repository-url>
-cd ClearCell
 bun install
-```
-
-### Development
-
-Run the backend WebSocket/SQLite server and the Vite frontend dev server in separate terminals:
-
-```bash
-# Terminal 1: Start Bun server (port 3000)
-bun run dev:server
-
-# Terminal 2: Start Vite client (port 5173)
-bun run dev:client
-```
-
-Open `http://localhost:5173` in your browser.
-
-### Production Build & Run
-
-```bash
 bun run build
-bun run start
+bun run start -- ./clearcell.db
 ```
 
+起動後、ブラウザで http://localhost:3000 を開きます。
+
+Windows 単体バイナリ（.exe）のビルド ＆ インストール
+フロントエンド資産（dist/）をバイナリ内部へ埋め込み、単体実行ファイルとしてビルドおよびユーザー PATH へ登録できます。
+
+```
+# ビルドのみ（./release/clearcell.exe を生成）
+bun run compile:win
+
+# ビルド ＋ %LOCALAPPDATA%\ClearCell への配置 ＆ PATH 登録
+powershell -ExecutionPolicy Bypass -File ./scripts/installer.ps1
+```
+
+インストール後は、任意のディレクトリからコマンド一発で起動できます（ブラウザも自動で開きます）。
+
+```
+clearcell myproject.db
+clearcell ./work.db --port 3001 --no-open
+```
+
+# 主要コマンドリファレンス
+
+## データ操作 ＆ パイプライン（|>）
+
+| コマンド | 説明 | 例 |
+|---|---|---|
+|set(target, val, unit?)|セル値（と任意の単位）を設定|set($sel, 1200, "JPY")|
+|map(target, fn)|関数で値を一括変換|map("B2:B10", x => x * 1.1)|
+|fill(target, val)|指定値で一括埋め|fill($sel, 0)|
+|seq(target, start, step)|連番を生成|seq("A2:A10", 1, 1)|
+|clear(target, mode?)|値または装飾を消去（'all' / 'value' / 'style'）|clear($sel)|
+|filter(fn) / sort(order?)|パイプライン上の要素を抽出・ソート|$sales \|> filter(v => v >= 1000) \|> sort("desc")|
+|uniq() / stat()|重複排除 / 件数・合計・平均・最小・最大を表示|$sales \|> stat()|
+|write(target)|パイプラインの結果を指定範囲へ書き込み|$sales \|> map(v => v \| 0) \|> write("D2:D10")|
 ---
 
-## Terminal Command Reference
-
-| Command | Description |
-| :--- | :--- |
-| `vals($sel)` | Extract raw values from selected cells as an array |
-| `sum($sel)` / `avg($sel)` | Calculate sum or average of numeric cells in selection |
-| `set(target, value, schema?)` | Write a value to a cell (`"0:3"` / `"A4"`) or range (`$sel`) |
-| `map($sel, (v, idx) => ...)` | Transform each cell's value in selection via an iterator function |
-| `fill($sel, [10, 20, 30])` | Populate selection sequentially from an array or generator function |
-| `seq($sel, start, step)` | Generate a numeric sequence across selection |
-| `clear($sel)` | Delete data and display styles for selected cells |
-| `schema($sel, { unit: 'JPY' })` | Update schema metadata without altering values or styles |
-| `style($sel, { bgColor: '#1e3a8a' })` | Update visual properties without touching data objects |
-| `rule($sel, "val < 0 ? { textColor: '#f87171' } : null")` | Apply dynamic value-driven style rules |
-| `macro("name", "code")` | Save a named reusable macro to SQLite |
-| `macroFromHistory("name", [1, 2])` | Bundle executed history IDs into a named macro |
-| `run("name")` | Execute a saved macro |
-| `reactive($sel, "macroName")` | Bind a macro to fire when the user directly edits the cell |
-| `chart("Title", "bar", "A2:A4", "B2:B4")` | Add a bar or line chart widget to the dashboard |
-| `kpi("Title", "B4")` | Add a single-value KPI card to the dashboard |
-| `undo()` / `redo()` | Step backward or forward through state history (up to 20 steps) |
-| `utcNow()` / `now()` / `today()` | Return formatted timestamp or date strings |
-
+## DB 管理・名前定義・安全策
+|コマンド|説明|例|
+|---|---|---|
+|open(path)|別の SQLite DB ファイルへ動的切り替え|open("./archive.db")|
+|db()|現在開いている DB のフルパスを表示|db()|
+|snapshot(label) / restore(label)|スナップショットの作成 / 復元（一覧は snapshots()）|snapshot("before_update")|
+|def(name, range?)|永続変数（名前付きレンジ）を DB に保存（一覧は defs()）|def("sales", "B2:B20")|
+|lock(target) / unlock(target)|セル範囲の読み取り専用ロック / 解除（一覧は locks()）|lock("A1:B10")|
+|validate(target)|スキーマ型と実際の値の整合性を検証|validate("B2:B20")|
+|audit(limit?)|DB を変更したコマンドの監査ログを表示|audit(20)|
+|undo() / redo()|直前の変更の取り消し / やり直し|undo()|
 ---
-
-## License
-
-MIT
+# ディレクトリ構成
+```
+ClearCell/
+├── scripts/
+│   ├── embed-assets.ts       # dist/ 静的資産を TS モジュールへ Base64 埋め込み
+│   ├── installer.ps1         # Windows 用バイナリ配置 ＆ PATH 登録スクリプト
+│   └── sync-gdrive.ps1       # Google Drive ミラーリングスクリプト
+├── src/
+│   ├── shared/
+│   │   ├── types.ts          # セル・表示・チャート・WebSocket 通信型定義
+│   │   ├── commandRegistry.ts# コマンドメタデータ（補完・ヘルプ・ハイライトの単一信頼源）
+│   │   ├── lexer.ts          # 共通レキサー・レインボー括弧ハイライター・|> 分割パーサー
+│   │   └── csv.ts            # RFC4180 CSV パーサー ＆ シリアライザー
+│   ├── server/
+│   │   ├── index.ts          # Bun HTTP / WebSocket サーバー・CLI 引数・埋め込み配信
+│   │   ├── db.ts             # bun:sqlite 永続化・WAL管理・自動バックアップ・スナップショット
+│   │   ├── store.ts          # インメモリ状態管理・Undo/Redo・名前定義解決
+│   │   ├── evaluator.ts      # JS 式 ＆ |> パイプライン評価エンジン・ロック／件数ガード
+│   │   └── embeddedAssets.ts # ビルド時生成の埋め込みアセット（開発時は空オブジェクト）
+│   └── client/
+│       └── components/
+│           └── TerminalPane.tsx # xterm.js ターミナル・ANSI ハイライト・動的補完 UI
+└── package.json
+```

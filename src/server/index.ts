@@ -200,8 +200,6 @@ const server = Bun.serve({
   },
 });
 
-console.log(`ClearCell Server running at http://localhost:${server.port}`);
-
 const url = `http://localhost:${server.port}`;
 console.log(`ClearCell Server running at ${url}`);
 console.log(`Database: ${store.db.dbPath}`);

@@ -33,6 +33,12 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 # Finder (MacOS) folder config
 .DS_Store
 
+# builds
+release/
+src/server/embeddedAssets.ts
+.clearcell_backups/
+.clearcell_snapshots/
+
 # Local db
 *.db
 *.db-shm
@@ -40,3 +46,4 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 
 # Drive sync script
 sync-gdrive.ps1
+
