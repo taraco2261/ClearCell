@@ -25,6 +25,7 @@ export interface DisplayObject {
   bgColor?: string;
   textColor?: string;
   styleRule?: string;
+  locked?: boolean;
 }
 
 export interface ChartWidget {

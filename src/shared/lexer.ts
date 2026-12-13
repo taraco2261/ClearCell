@@ -99,7 +99,7 @@ export function tokenizeCommand(input: string): Token[] {
 
     // 7. パイプ・アロー・演算子
     const twoChar = input.slice(i, i + 2);
-    if (['=>', '==', '!=', '<=', '>=', '&&', '||'].includes(twoChar)) {
+    if (['|>', '=>', '==', '!=', '<=', '>=', '&&', '||'].includes(twoChar)) {
       tokens.push({ type: 'operator', value: twoChar });
       i += 2;
       continue;
@@ -150,4 +150,28 @@ export function highlightToAnsi(input: string): string {
       }
     })
     .join('');
+}
+
+export function splitPipelineStages(input: string): string[] {
+  const tokens = tokenizeCommand(input);
+  const stages: string[] = [];
+  let current = '';
+  let depth = 0;
+
+  for (const t of tokens) {
+    if (t.type === 'paren') {
+      if (t.value === '(' || t.value === '[' || t.value === '{') depth++;
+      else depth = Math.max(0, depth - 1);
+    }
+    if (t.type === 'operator' && t.value === '|>' && depth === 0) {
+      stages.push(current.trim());
+      current = '';
+    } else {
+      current += t.value;
+    }
+  }
+  if (current.trim().length > 0) {
+    stages.push(current.trim());
+  }
+  return stages;
 }

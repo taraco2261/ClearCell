@@ -34,9 +34,9 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 .DS_Store
 
 # Local db
-.db
-.db-shm
-.db-wal
+*.db
+*.db-shm
+*.db-wal
 
 # Drive sync script
 sync-gdrive.ps1

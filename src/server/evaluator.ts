@@ -2,6 +2,7 @@ import { inspect } from 'node:util';
 import type { ChartWidget, DataObject, DisplayObject } from '../shared/types';
 import type { CellTarget, ClearCellStore } from './store';
 import { COMMAND_REGISTRY } from '../shared/commandRegistry';
+import { splitPipelineStages } from '../shared/lexer';
 
 export interface EvalResult {
   output: string;
@@ -31,7 +32,25 @@ export function evaluateCommand(
   let mutated = false;
   let snapshotTaken = false;
   let skipSnapshot = false;
+  const isForce = /\s--force\s*$/.test(command);
+  const cleanCommand = isForce ? command.replace(/\s--force\s*$/, '').trim() : command.trim();
+  const BULK_LIMIT = 100;
 
+  const assertWritable = (cells: DataObject[]) => {
+    const lockedIds = cells
+      .filter((c) => store.display[c.id]?.locked)
+      .map((c) => c.id);
+    if (lockedIds.length > 0) {
+      throw new Error(
+        `Protected cells locked (${lockedIds.slice(0, 5).join(', ')}${lockedIds.length > 5 ? '...' : ''}). Use unlock() first.`
+      );
+    }
+    if (!isForce && !ctx.isNested && cells.length > BULK_LIMIT) {
+      throw new Error(
+        `Safety guard: ${cells.length} cells will be modified (> ${BULK_LIMIT}). Append " --force" to execute.`
+      );
+    }
+  };
   const ensureSnapshot = () => {
     if (!ctx.isNested && !snapshotTaken) {
       store.pushSnapshot();
@@ -62,6 +81,19 @@ export function evaluateCommand(
       get: () => store.resolveTargets(expr),
     });
   }
+
+  let pipeInput: unknown = undefined;
+  const toValues = (src: unknown): unknown[] => {
+    if (Array.isArray(src)) {
+      return src.map((item) =>
+        item && typeof item === 'object' && 'value' in item ? (item as DataObject).value : item
+      );
+    }
+    if (typeof src === 'string') {
+      return store.resolveTargets(src).map((c) => c.value);
+    }
+    return src === undefined ? [] : [src];
+  };
 
   const api = {
     ...namedRangeProps,
@@ -125,6 +157,7 @@ export function evaluateCommand(
     set: (target: CellTarget, value: unknown, schema?: Partial<DataObject['schema']>) => {
       const cells = store.resolveTargets(target);
       if (cells.length === 0) return 'No target cells.';
+      assertWritable(cells);
       ensureSnapshot();
       for (const cell of cells) {
         applyValueToCell(cell, value, schema);
@@ -139,6 +172,7 @@ export function evaluateCommand(
     ) => {
       const cells = store.resolveTargets(target);
       if (cells.length === 0) return 'No target cells.';
+      assertWritable(cells);
       ensureSnapshot();
       cells.forEach((cell, idx) => {
         const nextVal = mapper(cell.value, idx, cell);
@@ -154,6 +188,7 @@ export function evaluateCommand(
     ) => {
       const cells = store.resolveTargets(target);
       if (cells.length === 0) return 'No target cells.';
+      assertWritable(cells);
       ensureSnapshot();
       cells.forEach((cell, idx) => {
         const nextVal = updater(cell.value, cell, idx);
@@ -169,6 +204,7 @@ export function evaluateCommand(
     ) => {
       const cells = store.resolveTargets(target);
       if (cells.length === 0) return 'No target cells.';
+      assertWritable(cells);
       ensureSnapshot();
       if (typeof source === 'function') {
         cells.forEach((cell, idx) => {
@@ -187,6 +223,7 @@ export function evaluateCommand(
     seq: (target: CellTarget = $sel, start = 1, step = 1) => {
       const cells = store.resolveTargets(target);
       if (cells.length === 0) return 'No target cells.';
+      assertWritable(cells);
       ensureSnapshot();
       cells.forEach((cell, idx) => {
         applyValueToCell(cell, start + idx * step, { type: 'number' });
@@ -198,6 +235,7 @@ export function evaluateCommand(
     clear: (target: CellTarget = $sel) => {
       const cells = store.resolveTargets(target);
       if (cells.length === 0) return 'No target cells.';
+      assertWritable(cells);
       ensureSnapshot();
       for (const cell of cells) {
         delete store.data[cell.id];
@@ -414,9 +452,8 @@ export function evaluateCommand(
       return ok ? `Macro '${name}' deleted.` : `Macro '${name}' not found.`;
     },
     
-// --- CSV 入出力コマンド ---
+    // --- CSV 入出力コマンド ---
     importCsv: (csvText: string, startRef?: string) => {
-      ensureSnapshot();
       let startCol = store.currentSelection?.start.col ?? 0;
       let startRow = store.currentSelection?.start.row ?? 0;
       if (startRef) {
@@ -425,6 +462,20 @@ export function evaluateCommand(
         startCol = c ?? 0;
         startRow = r ?? 0;
       }
+      // ロック済みセルが開始位置付近にあれば事前ブロック
+      const lockedAny = Object.keys(store.display).filter((id) => store.display[id]?.locked);
+      if (lockedAny.length > 0) {
+        const lines = csvText.split(/\r?\n/).filter((l) => l.length > 0);
+        const targetIds: DataObject[] = [];
+        for (let r = 0; r < lines.length; r++) {
+          for (let c = 0; c < (lines[r]?.split(',').length ?? 0); c++) {
+            const cell = store.data[`${startCol + c}:${startRow + r}`];
+            if (cell) targetIds.push(cell);
+          }
+        }
+        assertWritable(targetIds);
+      }
+      ensureSnapshot();
       const stats = store.importCsvText(csvText, startCol, startRow);
       mutated = true;
       return `Imported ${stats.rows} row(s) x ${stats.cols} col(s) at [${startCol}:${startRow}].`;
@@ -503,19 +554,140 @@ export function evaluateCommand(
     help: () =>{
       return COMMAND_REGISTRY.map((c) => `${c.insertText.padEnd(22)} - ${c.description}`).join('\n');
     },
+
+    get $_() {
+      return pipeInput;
+    },
+
+    // --- パイプライン対応フィルタ・変換・集計・書き込み ---
+    filter: (
+      arg1: unknown,
+      arg2?: (val: any, idx: number) => boolean
+    ) => {
+      const hasPipe = pipeInput !== undefined && typeof arg1 === 'function';
+      const source = hasPipe ? pipeInput : arg1;
+      const pred = (hasPipe ? arg1 : arg2) as (val: any, idx: number) => boolean;
+      const list = Array.isArray(source)
+        ? source
+        : typeof source === 'string'
+        ? store.resolveTargets(source)
+        : [];
+      return list.filter((item, idx) => {
+        const val = item && typeof item === 'object' && 'value' in item ? item.value : item;
+        return pred(val, idx);
+      });
+    },
+
+    sort: (arg1?: unknown, arg2?: 'asc' | 'desc') => {
+      const hasPipe = pipeInput !== undefined && (arg1 === undefined || arg1 === 'asc' || arg1 === 'desc');
+      const raw = hasPipe ? pipeInput : arg1 ?? $sel;
+      const order = (hasPipe ? arg1 : arg2) ?? 'asc';
+      const vals = [...toValues(raw)];
+      return vals.sort((a: any, b: any) => {
+        if (a === b) return 0;
+        const cmp = a > b ? 1 : -1;
+        return order === 'desc' ? -cmp : cmp;
+      });
+    },
+
+    uniq: (target: unknown = pipeInput ?? $sel) => {
+      return Array.from(new Set(toValues(target)));
+    },
+
+    stat: (target: unknown = pipeInput ?? $sel) => {
+      const vals = toValues(target);
+      const nums = vals.filter((v): v is number => typeof v === 'number');
+      const total = nums.reduce((a, b) => a + b, 0);
+      return {
+        count: vals.length,
+        numericCount: nums.length,
+        sum: total,
+        avg: nums.length ? Number((total / nums.length).toFixed(4)) : 0,
+        min: nums.length ? Math.min(...nums) : null,
+        max: nums.length ? Math.max(...nums) : null,
+      };
+    },
+
+    write: (target: CellTarget, dataArg?: unknown) => {
+      const source = dataArg !== undefined ? dataArg : pipeInput;
+      if (source === undefined) throw new Error('write(target): 書き込むデータがありません');
+      const cells = store.resolveTargets(target);
+      if (cells.length === 0) return 'No target cells.';
+      assertWritable(cells);
+      ensureSnapshot();
+      const vals = toValues(source);
+      const count = Math.min(cells.length, vals.length);
+      for (let i = 0; i < count; i++) {
+        applyValueToCell(cells[i]!, vals[i]);
+      }
+      mutated = true;
+      return `Wrote ${count} cell(s).`;
+    },
+
+    // --- 読み取り専用ロック・スキーマ検証 ---
+    lock: (target: CellTarget = $sel) => {
+      const cells = store.resolveTargets(target);
+      if (cells.length === 0) return 'No target cells.';
+      ensureSnapshot();
+      for (const cell of cells) {
+        const prev = store.display[cell.id] ?? { cellId: cell.id };
+        store.display[cell.id] = { ...prev, locked: true };
+      }
+      mutated = true;
+      return `Locked ${cells.length} cell(s).`;
+    },
+
+    unlock: (target: CellTarget = $sel) => {
+      const cells = store.resolveTargets(target);
+      if (cells.length === 0) return 'No target cells.';
+      ensureSnapshot();
+      for (const cell of cells) {
+        if (store.display[cell.id]) {
+          delete store.display[cell.id]!.locked;
+        }
+      }
+      mutated = true;
+      return `Unlocked ${cells.length} cell(s).`;
+    },
+
+    locks: () => {
+      const locked = Object.values(store.display).filter((d) => d.locked);
+      return locked.length === 0
+        ? 'No locked cells.'
+        : `Locked cells (${locked.length}): ${locked.map((d) => d.cellId).join(', ')}`;
+    },
+
+    validate: (target: CellTarget = $sel) => {
+      const cells = store.resolveTargets(target);
+      const invalid: string[] = [];
+      for (const c of cells) {
+        if (c.value === null || c.value === '') continue;
+        const actual = inferType(c.value);
+        if (actual !== c.schema.type) {
+          invalid.push(`${c.id} (expected ${c.schema.type}, got ${actual}: ${JSON.stringify(c.value)})`);
+        }
+      }
+      return invalid.length === 0
+        ? `OK: All ${cells.length} cell(s) match schema.`
+        : `Schema mismatches (${invalid.length}):\n${invalid.join('\n')}`;
+    },
   };
-  
-  try {
+
+try {
     const keys = Object.keys(api);
-    const values = Object.values(api);
+    const stages = splitPipelineStages(cleanCommand);
 
-    let fnBody = command.trim();
-    if (!fnBody.includes(';') && !fnBody.includes('\n') && !fnBody.startsWith('return ')) {
-      fnBody = `return (${fnBody});`;
+    let rawResult: unknown = undefined;
+    for (let s = 0; s < stages.length; s++) {
+      pipeInput = rawResult;
+      const currentValues = keys.map((k) => (k === '$_' ? pipeInput : (api as any)[k]));
+      let stageCode = stages[s]!;
+      if (!stageCode.includes(';') && !stageCode.includes('\n') && !stageCode.startsWith('return ')) {
+        stageCode = `return (${stageCode});`;
+      }
+      const evaluator = new Function(...keys, stageCode);
+      rawResult = evaluator(...currentValues);
     }
-
-    const evaluator = new Function(...keys, fnBody);
-    const rawResult = evaluator(...values);
 
     const formatted =
       rawResult === undefined
@@ -533,8 +705,8 @@ export function evaluateCommand(
   } catch (err: any) {
     try {
       const keys = Object.keys(api);
-      const values = Object.values(api);
-      const stmtEvaluator = new Function(...keys, command);
+      const values = keys.map((k) => (k === '$_' ? pipeInput : (api as any)[k]));
+      const stmtEvaluator = new Function(...keys, cleanCommand);
       const rawResult = stmtEvaluator(...values);
       const formatted =
         rawResult === undefined

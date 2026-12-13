@@ -48,6 +48,16 @@ export const COMMAND_REGISTRY: CommandMeta[] = [
   { name: 'charts', insertText: 'charts()', description: 'ウィジェット一覧を表示', category: 'chart' },
   { name: 'delChart', insertText: 'delChart(', description: 'ウィジェットを削除', category: 'chart' },
   { name: 'clearCharts', insertText: 'clearCharts()', description: '全ウィジェットを削除', category: 'chart' },
+  // パイプライン・業務安全策
+  { name: 'filter', insertText: 'filter(', description: '条件に一致する要素・セルを抽出', category: 'data' },
+  { name: 'sort', insertText: 'sort(', description: '値を昇順/降順でソート', category: 'data' },
+  { name: 'uniq', insertText: 'uniq(', description: '重複を除いた一意な値一覧を取得', category: 'stats' },
+  { name: 'stat', insertText: 'stat(', description: '件数・合計・平均・最小・最大を一括表示', category: 'stats' },
+  { name: 'write', insertText: 'write(', description: 'パイプラインの結果を指定範囲へ書き込み', category: 'data' },
+  { name: 'lock', insertText: 'lock(', description: 'セル範囲を読み取り専用ロック', category: 'db' },
+  { name: 'unlock', insertText: 'unlock(', description: 'セル範囲のロックを解除', category: 'db' },
+  { name: 'locks', insertText: 'locks()', description: 'ロック中のセル数を確認', category: 'db' },
+  { name: 'validate', insertText: 'validate(', description: 'スキーマ型と実際の値の整合性を検証', category: 'db' },
   // ユーティリティ
   { name: 'help', insertText: 'help()', description: 'コマンド一覧を表示', category: 'util' },
   { name: 'now', insertText: 'now()', description: '現在日時（ローカル）を取得', category: 'util' },
